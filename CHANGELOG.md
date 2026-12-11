@@ -1,0 +1,39 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- `Reader` caches its last observed snapshot as an `Arc` and revalidates it against the publication version. A read whose version is current costs one atomic load and a dereference, with no shared-memory store; a new publication refreshes the cache through the read-preferred pin. `Reader::release()` hands the cached snapshot back for readers that go idle.
+- `MwRcu::uncached_reader()` provides a reader that pins on every read and retains no snapshot after its guards are dropped. It trades the cached reader's throughput for lower memory retention with large, infrequently read snapshots.
+- `Reader::version()` stays available, and `ReadGuard` is a cheaply cloneable reference to the cached snapshot.
+- Builder API for the container: `MwRcu::builder().capacity(usize).idle_tick(Duration).build(initial)`; ring capacity and idle tick are now configurable.
+- The aggregator skips the idle sleep while a drain finds work, so a burst of stores is handled at full polling speed instead of being throttled by the idle tick.
+- Aggregator panic payloads are now propagated by `MwRcu::drop` instead of being replaced by a synthetic message.
+- `benches/dense.rs` separates four-writer dense store submission from single-writer final-marker visibility, with optional publication-version progress reporting. `benches/tail.rs` compares mw-rcu and arc-swap using preallocated per-operation latency samples, p50/p99/p99.9/p99.99/max summaries, cached and uncached reads, and heap-backed payloads with drop accounting.
+- `benches/matrix.rs` now also compares the arc-swap `Cache` read path and both smr-swap modes, with single-writer smr-swap owning the container and multi-writer configs going through `lfrlock`. The matrix uses sparse writes so each backend publishes a comparable number of values; dense mw-rcu store bursts are coalesced before publication and are not counted as completed updates. It scales to 32 writers x 32 readers, synchronizes workers through a blocking barrier so oversubscribed configurations do not measure scheduler timeslices, and gives every reader 262,144 pin+load cycles per round to amortize the barrier hand-off. README matrix updated.
+- README corrections: visibility latency has no hard upper bound (the idle tick is the polling interval, and `Reader::version()` counts aggregator publications rather than per-writer stores, so poll on the value), the per-writer FIFO claim is qualified with the per-tick coalescing caveat, and a store racing `MwRcu::drop` can be lost despite returning `Ok`.
+
+### Changed
+
+- Default per-writer ring capacity is now 512 to reduce memory use. Benchmarks explicitly configure 8192 to keep their workloads independent of the default.
+- The shutdown flag is read with `Acquire` in `Writer::store`, giving the Err-on-drop contract a defined cross-thread visibility guarantee.
+- `Reader::pin` takes `&mut self` and returns a `ReadGuard` that borrows the cached snapshot; `Reader` no longer is a plain `swmr-cell` `LocalReader`, so reentrant pinning through one handle is gone (clone the guard instead).
+- `MwRcu` and its builder now require `T: Sync` in addition to `Send`, matching the cross-thread sharing of `&T` by readers.
+- Published snapshots use `Arc`, so the thread releasing the last reference can run `T::drop`; this includes cached readers. Queued and superseded values continue to be dropped on the aggregator thread.
+- Each aggregator pass now publishes only its final snapshot instead of publishing every writer's latest value separately. This avoids intermediate `Arc` allocations, versions, and cache refreshes; stores in the same pass can be coalesced across writers as well as within each writer ring.
+- Ring draining consumes at most one observed chunk per writer per pass and publishes the ring head once per chunk. This removes per-element head stores and prevents a continuously refilled ring from starving later writers.
+- Benchmark numbers in the README reflect the cached reader path; the matrix is now level with the cached `arc-swap` reader instead of ~40% behind it.
+
+### Fixed
+
+- Critical: a store followed immediately by dropping its writer could be silently lost even though `store` returned `Ok`; the aggregator now checks the writer's closed flag before draining its ring, so the final store is drained before deregistration and cannot be lost merely because its writer was dropped.
+
+## [0.1.0] - 2025-12-11
+
+- Initial release: per-writer SPSC front-end, background aggregator thread, wait-free read-preferred publication via `swmr-cell`, whole-snapshot LWW semantics with per-writer FIFO, eventual visibility bounded by the aggregator tick.

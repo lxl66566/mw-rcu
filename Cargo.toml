@@ -1,0 +1,56 @@
+[package]
+name         = "mw-rcu"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.85"
+description  = "Multi-writer RCU: sharded SPSC front-end, background aggregator, wait-free read-preferred publication"
+repository   = "https://github.com/lxl66566/mw-rcu"
+license      = "MIT OR Apache-2.0"
+keywords     = ["concurrent", "lock-free", "rcu", "spsc", "wait-free"]
+categories   = ["concurrency", "data-structures"]
+include      = ["/CHANGELOG.md", "/LICENSE-*", "/README.md", "/benches/**", "/src/**"]
+
+[[bench]]
+harness = false
+name    = "mw_rcu"
+
+[[bench]]
+harness = false
+name    = "matrix"
+
+[[bench]]
+harness = false
+name    = "dense"
+
+[[bench]]
+harness = false
+name    = "tail"
+
+[dependencies]
+rtrb      = "0.4"
+swmr-cell = { version = "0.3", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+arc-swap   = "1"
+lfrlock    = "0.3"
+smr-swap   = "0.10"
+tourbillon = "0.4.1"
+
+[dev-dependencies.cargo-husky]
+version          = "1"
+default-features = false
+features         = ["precommit-hook", "run-cargo-fmt"]
+
+[lints.clippy]
+all                     = { level = "warn", priority = -1 }
+cargo                   = { level = "warn", priority = -1 }
+doc_markdown            = "allow"
+missing_errors_doc      = "allow"
+missing_panics_doc      = "allow"
+multiple_crate_versions = "allow"
+pedantic                = { level = "warn", priority = -1 }
+wildcard_imports        = "allow"
+
+[lints.rust]
+unsafe_code           = "forbid"
+unused_qualifications = "warn"
