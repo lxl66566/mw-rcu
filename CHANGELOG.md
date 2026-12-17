@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The aggregator waits for its idle tick with `thread::park_timeout` instead of `thread::sleep`; stores and `MwRcu::drop` unpark it, so a large configured idle tick no longer delays visibility or shutdown.
 - Default per-writer ring capacity is now 512 to reduce memory use. Benchmarks explicitly configure 8192 to keep their workloads independent of the default.
 - The shutdown flag is read with `Acquire` in `Writer::store`, giving the Err-on-drop contract a defined cross-thread visibility guarantee.
 - `Reader::pin` takes `&mut self` and returns a `ReadGuard` that borrows the cached snapshot; `Reader` no longer is a plain `swmr-cell` `LocalReader`, so reentrant pinning through one handle is gone (clone the guard instead).
@@ -33,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Critical: a store followed immediately by dropping its writer could be silently lost even though `store` returned `Ok`; the aggregator now checks the writer's closed flag before draining its ring, so the final store is drained before deregistration and cannot be lost merely because its writer was dropped.
+- Critical: a store into a writer closed before `MwRcu::drop` could still be lost if the aggregator drained before the push and only observed the shutdown flag after that drain. The aggregator now observes shutdown before draining, so the final pass covers every push that happened before the container's shutdown.
 
 ## [0.1.0] - 2025-12-11
 

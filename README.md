@@ -45,11 +45,11 @@ use mw_rcu::MwRcu;
 
 let rcu = MwRcu::builder()
     .capacity(1024) // Values per writer; default 512.
-    .idle_tick(Duration::from_micros(10)) // Idle poll interval; default 50 µs.
+    .idle_tick(Duration::from_micros(10)) // Max idle wait; default 50 µs.
     .build(0u64);
 ```
 
-Each writer allocates `capacity × size_of::<T>()` for its ring. For large snapshots, use `MwRcu<Arc<P>>` or `MwRcu<Box<P>>` to keep rings pointer-sized. Use a larger capacity such as 8192 for dense store bursts; the benchmarks below do so explicitly. A smaller idle tick usually reduces visibility latency while increasing idle CPU use.
+Each writer allocates `capacity × size_of::<T>()` for its ring. For large snapshots, use `MwRcu<Arc<P>>` or `MwRcu<Box<P>>` to keep rings pointer-sized. Use a larger capacity such as 8192 for dense store bursts; the benchmarks below do so explicitly. Stores and container shutdown unpark an idle aggregator, so `idle_tick` only bounds wake-free idle waits such as reclaiming closed writers; a smaller tick reduces those waits while increasing idle CPU use.
 
 Cache refreshes and uncached reads use Linux `membarrier` when available. Other platforms fall back to a `SeqCst` fence.
 

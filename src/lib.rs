@@ -16,10 +16,10 @@
 //!   per ring survives, and values from earlier rings are superseded by the final value. Per-writer
 //!   FIFO holds for the observable subsequence; cross-writer order is the aggregator's observation
 //!   order, not a consensus. While passes keep finding work it polls without sleeping; after an
-//!   active pass comes up empty it spins a bounded pause-hint burst before falling back to the idle
-//!   tick, so a burst of stores is picked up in ~µs without busy idling. Publication and garbage
-//!   collection (including the asymmetric `membarrier` heavy barrier) run here, amortized and off
-//!   the hot paths.
+//!   active pass comes up empty it spins a bounded pause-hint burst before parking for the idle
+//!   tick, so a burst of stores is picked up in ~µs without busy idling. A store or container
+//!   shutdown unparks an idle aggregator. Publication and garbage collection (including the
+//!   asymmetric `membarrier` heavy barrier) run here, amortized and off the hot paths.
 //! - **Readers** normally cache the last published snapshot as an `Arc` and revalidate it against
 //!   the publication version, so a read that hits the current version costs one atomic load and a
 //!   dereference. A new publication refreshes the cache through `swmr_cell`'s read-preferred pin: a
@@ -27,12 +27,12 @@
 //!   [`MwRcu::uncached_reader`] instead pins on every read and retains no snapshot once its guards
 //!   are dropped, reducing memory retention for large snapshots.
 //!
-//! Visibility is eventual: a store returns before the value is observable (typically
-//! within one aggregator tick; scheduler delay, backpressure, or aggregator starvation
-//! can extend this without bound). Slow or pre-empted readers never block writers or the
-//! aggregator's reclamation of retired handles. A cached reader that stops reading keeps its last
-//! observed snapshot alive until it reads again or calls [`Reader::release`], so an idle cached
-//! reader retains at most its own last snapshot.
+//! Visibility is eventual: a store returns before the value is observable, and an idle
+//! aggregator is woken by the store (scheduler delay, ring backpressure, or aggregator
+//! starvation can extend visibility without bound). Slow or pre-empted readers never block writers
+//! or the aggregator's reclamation of retired handles. A cached reader that stops reading keeps its
+//! last observed snapshot alive until it reads again or calls [`Reader::release`], so an idle
+//! cached reader retains at most its own last snapshot.
 //!
 //! Queued and superseded values are dropped on the aggregator thread. A published snapshot is
 //! dropped by the thread that releases its last `Arc` reference, which can be a cached reader.
@@ -71,10 +71,10 @@ use std::{
     fmt,
     marker::PhantomData,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    thread::JoinHandle,
+    thread::{JoinHandle, Thread},
     time::Duration,
 };
 
@@ -87,8 +87,8 @@ const DEFAULT_CAPACITY: usize = 512;
 const DEFAULT_IDLE_TICK: Duration = Duration::from_micros(50);
 
 /// Pause-hint burst length after an active pass finds no work. Bridges the gap
-/// between "stores are arriving" and "go to sleep" so bursty load is picked up in
-/// ~µs, while idle periods still reach the sleep within one burst.
+/// between "stores are arriving" and "park for the idle tick" so bursty load is
+/// picked up in ~µs, while idle periods still park within one burst.
 const ADAPTIVE_SPIN_HINTS: u32 = 256;
 
 /// Wait-free reader handle bound to one thread. Create one per reader thread via
@@ -252,7 +252,10 @@ impl<T> Writer<T> {
                 return Err(value);
             }
             match self.producer.push(value) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.shared.unpark_aggregator();
+                    return Ok(());
+                },
                 Err(rtrb::PushError::Full(back)) => {
                     value = back;
                     std::thread::yield_now();
@@ -288,6 +291,16 @@ struct Shared<T> {
     shutdown: AtomicBool,
     capacity: usize,
     idle_tick: Duration,
+    aggregator: OnceLock<Thread>,
+}
+
+impl<T> Shared<T> {
+    fn unpark_aggregator(&self) {
+        self.aggregator
+            .get()
+            .expect("aggregator handle is stored during build")
+            .unpark();
+    }
 }
 
 /// Builder for [`MwRcu`]; start from [`MwRcu::builder`]. The type parameter is
@@ -316,9 +329,10 @@ impl<T> MwRcuBuilder<T> {
         self
     }
 
-    /// Set the aggregator's idle polling interval (default 50 µs). Store-to-visible
-    /// latency is typically about one tick; scheduler delay, ring backpressure, or
-    /// aggregator starvation can extend it without bound.
+    /// Set the aggregator's maximum idle wait (default 50 µs). While idle the
+    /// aggregator parks for at most this interval; a store or container shutdown
+    /// unparks it earlier. Scheduler delay, ring backpressure, or aggregator
+    /// starvation can still extend store-to-visible latency without bound.
     ///
     /// # Panics
     ///
@@ -343,6 +357,7 @@ impl<T: Send + Sync + 'static> MwRcuBuilder<T> {
             shutdown: AtomicBool::new(false),
             capacity: self.capacity,
             idle_tick: self.idle_tick,
+            aggregator: OnceLock::new(),
         });
         let aggregator = std::thread::Builder::new()
             .name("mw-rcu-aggregator".into())
@@ -351,6 +366,10 @@ impl<T: Send + Sync + 'static> MwRcuBuilder<T> {
                 move || aggregator_loop(cell, &shared)
             })
             .expect("spawn aggregator thread");
+        shared
+            .aggregator
+            .set(aggregator.thread().clone())
+            .expect("aggregator handle slot is empty");
         MwRcu {
             shared,
             factory,
@@ -439,9 +458,11 @@ impl<T: Send + Sync + 'static> fmt::Debug for MwRcu<T> {
 impl<T: Send + Sync + 'static> Drop for MwRcu<T> {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
-        // Aggregator observes the flag within one idle tick and drains the rings
-        // one final time before exiting. A push landing after that final drain is
-        // lost (see the struct docs); drop writers first.
+        // Unpark the aggregator so it observes the flag without waiting out the
+        // idle tick, drains the rings one final time, and exits. A push landing
+        // after that final drain is lost (see the struct docs); drop writers
+        // first.
+        self.shared.unpark_aggregator();
         if let Some(handle) = self.aggregator.take()
             && let Err(payload) = handle.join()
         {
@@ -481,6 +502,10 @@ fn aggregator_loop<T>(mut cell: SwmrCell<Arc<T>, true>, shared: &Shared<T>) {
     // bounded spin instead of a full sleep.
     let mut was_active = false;
     loop {
+        // Observe shutdown before draining: once it is visible, this pass covers
+        // every push from writers that closed before `MwRcu::drop`. Loading it
+        // after the drain missed pushes landing between drain and shutdown check.
+        let shutdown = shared.shutdown.load(Ordering::Acquire);
         let mut latest = None;
         {
             let mut registry = shared.registry.lock().unwrap();
@@ -509,7 +534,7 @@ fn aggregator_loop<T>(mut cell: SwmrCell<Arc<T>, true>, shared: &Shared<T>) {
             was_active = true;
             continue; // Busy while work remains; no sleep between busy passes.
         }
-        if shared.shutdown.load(Ordering::Acquire) {
+        if shutdown {
             return;
         }
         if was_active {
@@ -519,7 +544,7 @@ fn aggregator_loop<T>(mut cell: SwmrCell<Arc<T>, true>, shared: &Shared<T>) {
             }
             continue;
         }
-        std::thread::sleep(shared.idle_tick);
+        std::thread::park_timeout(shared.idle_tick);
     }
 }
 
@@ -786,6 +811,96 @@ mod tests {
                 "value queued at container drop was never published"
             );
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Regression: the aggregator's shutdown check once followed the drain. A
+    /// store pushed into a closed writer after that drain but before the
+    /// shutdown flag was set could be lost even though the writer was dropped
+    /// before the container. A long scan over many empty writers widens the
+    /// window deterministically.
+    #[test]
+    fn closing_writer_before_container_drop_is_drained() {
+        const EMPTY_WRITERS: usize = 50_000;
+        let rcu = MwRcu::builder()
+            .capacity(1)
+            .idle_tick(Duration::from_millis(1))
+            .build(0u64);
+        let mut target = rcu.writer();
+        let _empty: Vec<_> = (0..EMPTY_WRITERS).map(|_| rcu.writer()).collect();
+        let mut beacon = rcu.writer();
+        let reader = rcu.uncached_reader();
+
+        std::thread::sleep(Duration::from_millis(5));
+        beacon.store(1).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if *reader.pin() == 1 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "beacon never visible");
+            std::hint::spin_loop();
+        }
+
+        // The next aggregator pass scans `target` first, then the empty writers.
+        std::thread::sleep(Duration::from_micros(50));
+        target.store(2).unwrap();
+        drop(target);
+        drop(rcu);
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            if *reader.pin() == 2 {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "closed writer's store was lost at container drop"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Regression: shutdown must not wait out a large idle tick before joining
+    /// the parked aggregator.
+    #[test]
+    fn shutdown_with_large_idle_tick_is_prompt() {
+        let rcu = MwRcu::builder()
+            .idle_tick(Duration::from_secs(10))
+            .build(0u64);
+        // Let the aggregator finish its initial empty pass and park.
+        std::thread::sleep(Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        drop(rcu);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "container drop waited for the idle tick: {elapsed:?}"
+        );
+    }
+
+    /// Regression: a store into an idle container must wake the parked
+    /// aggregator instead of waiting for a large idle tick.
+    #[test]
+    fn store_into_idle_container_with_large_idle_tick_is_prompt() {
+        let rcu = MwRcu::builder()
+            .idle_tick(Duration::from_secs(10))
+            .build(0u64);
+        let mut writer = rcu.writer();
+        let mut reader = rcu.reader();
+        // Let the aggregator finish its initial empty pass and park.
+        std::thread::sleep(Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        writer.store(42).unwrap();
+        loop {
+            if *reader.pin() == 42 {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "store into an idle container waited for the idle tick"
+            );
+            std::thread::sleep(Duration::from_micros(100));
         }
     }
 
