@@ -1,6 +1,6 @@
 # mw-rcu
 
-Multi-writer RCU container: wait-free reads, non-blocking writes, eventual visibility. It suits workloads that poll the latest whole snapshot and tolerate intermediate updates being skipped.
+Multi-writer RCU container: wait-free cached reads, asynchronous writes with full-ring backpressure, eventual visibility. It suits workloads that poll the latest whole snapshot and tolerate intermediate updates being skipped.
 
 Each writer owns an SPSC ring. A background aggregator drains all rings, coalesces each pass into one snapshot, and publishes it through `swmr-cell`.
 
@@ -32,24 +32,38 @@ Create and reuse one `Writer` per writer thread and one `Reader` per reader thre
 
 ## Semantics
 
-- Stores are asynchronous and have no hard visibility deadline. A full writer ring applies backpressure by spinning and yielding.
+### Progress guarantees
+
+- Cached `Reader::pin` hit (publication version unchanged): one atomic version load and a dereference of the cached `Arc`. This path is wait-free: no shared-memory write, lock, or retry loop.
+- Cached `Reader::pin` refresh (new publication): runs `swmr-cell`'s read-preferred pin loop (store the reader's active version, light barrier, validate against `min_active_version`, capture the pointer). It retries if a concurrent publication reclaimed the observed version before validation, so it has no fixed step bound under continuous publication; it never waits on another reader.
+- `UncachedReader::pin`: a first pin runs the same revalidation loop on every read; nested pins and guard clones reuse the active pin without looping.
+- `Reader::version()` and `UncachedReader::version()` are one atomic load.
+- `Writer::store` submission: a bounded SPSC enqueue with no locks, CAS, or inter-writer coordination while the writer's ring has space. A full ring blocks the call (spins and yields) until the aggregator drains a slot; progress then depends on the aggregator being scheduled. Once shutdown is observed, `store` returns `Err(value)`.
+
+### Visibility and retention
+
+- Stores are asynchronous and have no hard visibility deadline.
 - The aggregator publishes only the final snapshot drained in each pass. Intermediate stores may never become visible. Per-writer FIFO applies only to the observed subsequence, with no cross-writer order guarantee.
 - `Reader` caches a snapshot for fast reads and retains it until the next read, `release()`, or drop. `uncached_reader()` pins on every read and retains no snapshot after its guards drop; long-lived guards can retain publication history.
+- Each `reader()` or `uncached_reader()` call registers a cache-aligned reader slot in `swmr-cell`. Dropped handles do not unregister the slot directly; dead slots are removed when the aggregator runs `SwmrCell::collect`, on publication once retired garbage exceeds the collection threshold or on an idle pass woken by the handle drop. Reuse one handle per thread; creating and dropping handles in a loop retains dead slots until collection runs.
 - Queued and superseded values drop on the aggregator thread. `T::drop` must not panic there. The last reader of a published snapshot may drop it instead.
 
 ## Configuration
 
 ```rust
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 use mw_rcu::MwRcu;
 
 let rcu = MwRcu::builder()
     .capacity(1024) // Values per writer; default 512.
     .idle_tick(Duration::from_micros(10)) // Max idle wait; default 50 µs.
+    .auto_reclaim_threshold(NonZeroUsize::new(8).unwrap()) // Retired snapshots before collection; default 4.
     .build(0u64);
 ```
 
-Each writer allocates `capacity × size_of::<T>()` for its ring. For large snapshots, use `MwRcu<Arc<P>>` or `MwRcu<Box<P>>` to keep rings pointer-sized. Use a larger capacity such as 8192 for dense store bursts; the benchmarks below do so explicitly. Stores and container shutdown unpark an idle aggregator, so `idle_tick` only bounds wake-free idle waits such as reclaiming closed writers; a smaller tick reduces those waits while increasing idle CPU use.
+Each writer allocates `capacity × size_of::<T>()` for its ring. For large snapshots, use `MwRcu<Arc<P>>` or `MwRcu<Box<P>>` to keep rings pointer-sized. Use a larger capacity such as 8192 for dense store bursts; the benchmarks below do so explicitly. Stores, reader-handle drops, and container shutdown unpark an idle aggregator, so `idle_tick` only bounds wake-free idle waits such as reclaiming closed writers; a smaller tick reduces those waits while increasing idle CPU use.
+
+Published snapshots are buffered after retirement until more than `auto_reclaim_threshold` of them accumulate, then the aggregator collects them by scanning registered reader slots and running a machine-wide `membarrier` on Linux (a `SeqCst` fence elsewhere). Raising the threshold trades collection scans and kernel barriers for memory retention: up to that many superseded snapshots stay alive between collections, delaying their `T::drop` and costing roughly `threshold × size_of::<T>()` (plus any versions pinned by active readers). The default of 4 keeps retention small; raise it for small snapshots under sustained publication, and keep it low for large snapshots.
 
 Cache refreshes and uncached reads use Linux `membarrier` when available. Other platforms fall back to a `SeqCst` fence.
 

@@ -5,7 +5,7 @@ description: Use when integrating or configuring the mw-rcu crate, selecting cac
 
 # Use mw-rcu
 
-`mw-rcu` publishes whole snapshots from multiple writers to many readers. Writes enter per-writer SPSC rings, and a background aggregator coalesces queued values into later publications. Reads are wait-free, writes avoid inter-writer coordination, and visibility is eventual.
+`mw-rcu` publishes whole snapshots from multiple writers to many readers. Writes enter per-writer SPSC rings, and a background aggregator coalesces queued values into later publications. Cached `Reader::pin` hits are wait-free; cache refreshes and first `UncachedReader::pin` calls use `swmr-cell`'s pin loop, which can retry under concurrent publication, and a full writer ring blocks `store` with spin and yield. Visibility is eventual.
 
 ## Check the workload fit
 
@@ -49,7 +49,7 @@ For large `T`, store `Arc<P>` or `Box<P>` so the rings contain pointers. Creatin
 
 ## Manage handles
 
-Create one `Writer` per writer thread and one reader handle per reader thread. A writer can move between threads but cannot be shared concurrently. Handles belong in worker state rather than per-operation loops.
+Create one `Writer` per writer thread and one reader handle per reader thread. A writer can move between threads but cannot be shared concurrently. Handles belong in worker state rather than per-operation loops. Creating a reader handle registers a slot in `swmr-cell`; dead slots are reclaimed by aggregator collection on publication or an idle pass woken by the handle drop, so creating and dropping handles in loops retains slots until then.
 
 | Handle | Read call | Retention and use |
 | --- | --- | --- |
@@ -96,6 +96,7 @@ Cache refreshes and uncached reads use Linux `membarrier` where supported. Other
 ## Review checklist
 
 - The application accepts eventual visibility, coalescing, and observable per-writer FIFO only.
+- Progress assumptions match the cached hit, pin refresh, and full-ring backpressure paths.
 - Writer and reader handles are created once per worker and reused.
 - Tests and application code poll values with deadlines instead of assuming immediate visibility.
 - Large snapshots use pointer-sized values, and reader retention matches the workload.

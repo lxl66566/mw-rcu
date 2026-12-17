@@ -9,10 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Progress guarantees are documented per path in README, crate docs, and the `mw-rcu` skill: cached `Reader::pin` hits are wait-free (one atomic load plus dereference); cache refreshes and first `UncachedReader::pin` calls run `swmr-cell`'s pin loop and may retry if a concurrent publication reclaimed the observed version; `Writer::store` is a bounded SPSC enqueue while the ring has space and blocks with spin and yield under full-ring backpressure until the aggregator drains a slot or shutdown returns the value. The Cargo description now reflects cached wait-free reads with eventual visibility.
+- `Reader` and `UncachedReader` drops signal the aggregator, which runs `SwmrCell::collect` on an idle pass to remove dead reader slots instead of waiting for the next publication. Reader creation docs and README describe the slot registration caveat and advise reusing one handle per thread.
+- Tests cover `Reader::release` dropping the cached snapshot and reloading the current snapshot on the next pin, plus builder rejection of `capacity(0)` and `idle_tick(0)`.
 - `Reader` caches its last observed snapshot as an `Arc` and revalidates it against the publication version. A read whose version is current costs one atomic load and a dereference, with no shared-memory store; a new publication refreshes the cache through the read-preferred pin. `Reader::release()` hands the cached snapshot back for readers that go idle.
 - `MwRcu::uncached_reader()` provides a reader that pins on every read and retains no snapshot after its guards are dropped. It trades the cached reader's throughput for lower memory retention with large, infrequently read snapshots.
 - `Reader::version()` stays available, and `ReadGuard` is a cheaply cloneable reference to the cached snapshot.
 - Builder API for the container: `MwRcu::builder().capacity(usize).idle_tick(Duration).build(initial)`; ring capacity and idle tick are now configurable.
+- `MwRcuBuilder::auto_reclaim_threshold(NonZeroUsize)` configures how many retired snapshots `swmr-cell` buffers before collection (default 4). Raising it amortizes reader-slot scans and `membarrier` calls on the aggregator thread at the cost of retaining more superseded snapshots and delaying their `T::drop`. On `write/mw-rcu-store`, raising the threshold from 4 to 16, 64, or 256 cut the measured aggregator kernel share from about 68% to 27%, 4%, and 5%, confirming collection's `membarrier` calls as the kernel cost; store wall time stayed noise-dominated (about 8-24 ns across runs) and visibility latency did not improve, so the default remains 4 to bound snapshot retention.
 - The aggregator skips the idle sleep while a drain finds work, so a burst of stores is handled at full polling speed instead of being throttled by the idle tick.
 - Aggregator panic payloads are now propagated by `MwRcu::drop` instead of being replaced by a synthetic message.
 - `benches/dense.rs` separates four-writer dense store submission from single-writer final-marker visibility, with optional publication-version progress reporting. `benches/tail.rs` compares mw-rcu and arc-swap using preallocated per-operation latency samples, p50/p99/p99.9/p99.99/max summaries, cached and uncached reads, and heap-backed payloads with drop accounting.
@@ -21,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The aggregator waits for its idle tick with `thread::park_timeout` instead of `thread::sleep`; stores and `MwRcu::drop` unpark it, so a large configured idle tick no longer delays visibility or shutdown.
+- The aggregator waits for its idle tick with `thread::park_timeout` instead of `thread::sleep`; stores, reader-handle drops, and `MwRcu::drop` unpark it, so a large configured idle tick no longer delays visibility, reader-slot cleanup, or shutdown.
 - Default per-writer ring capacity is now 512 to reduce memory use. Benchmarks explicitly configure 8192 to keep their workloads independent of the default.
 - The shutdown flag is read with `Acquire` in `Writer::store`, giving the Err-on-drop contract a defined cross-thread visibility guarantee.
 - `Reader::pin` takes `&mut self` and returns a `ReadGuard` that borrows the cached snapshot; `Reader` no longer is a plain `swmr-cell` `LocalReader`, so reentrant pinning through one handle is gone (clone the guard instead).
