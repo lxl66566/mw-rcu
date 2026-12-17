@@ -25,21 +25,22 @@
 //!   snapshots.
 //! - **Readers** normally cache the last published snapshot as an `Arc` and revalidate it against
 //!   the publication version, so a read that hits the current version costs one atomic load and a
-//!   dereference. A new publication refreshes the cache through `swmr_cell`'s read-preferred pin:
-//!   store the reader's active version, light barrier, validate against `min_active_version`, and
-//!   capture the pointer, retrying if a concurrent publication reclaimed the observed version.
-//!   [`MwRcu::uncached_reader`] instead runs that pin on every first read and retains no snapshot
-//!   once its guards are dropped, reducing memory retention for large snapshots.
+//!   dereference. A new publication refreshes the cache through `swmr-cell`'s pin: store the
+//!   reader's active version, issue the reader-side barrier (compiler-only with OS acceleration,
+//!   `SeqCst` otherwise), validate against the reclamation bound, and capture the pointer, retrying
+//!   if a concurrent publication reclaimed the observed version. [`MwRcu::uncached_reader`] instead
+//!   runs that pin on every first read and retains no snapshot once its guards are dropped,
+//!   reducing memory retention for large snapshots.
 //!
 //! # Progress guarantees
 //!
 //! - A cached [`Reader::pin`] hit (publication version unchanged) is wait-free: one atomic load and
 //!   a dereference of the cached `Arc`, with no shared-memory write and no retry loop.
 //! - A cached [`Reader::pin`] refresh (new publication) and a first [`UncachedReader::pin`] execute
-//!   `swmr-cell`'s read-preferred pin loop. It retries while a concurrent publication keeps
-//!   reclaiming the observed version before validation, so it has no fixed step bound under
-//!   continuous publication. Nested [`UncachedReader::pin`] calls and guard clones reuse the active
-//!   pin without looping.
+//!   `swmr-cell`'s pin loop. It retries while a concurrent publication keeps reclaiming the
+//!   observed version before validation, so it has no fixed step bound under continuous
+//!   publication. Nested [`UncachedReader::pin`] calls and guard clones reuse the active pin
+//!   without looping.
 //! - [`Writer::store`] submission is a bounded SPSC enqueue with no locks, CAS, or inter-writer
 //!   coordination while the ring has space. When the ring is full, `store` spins and yields until
 //!   the aggregator drains a slot or shutdown is observed (`Err(value)`), so its progress depends
@@ -53,14 +54,16 @@
 //! cached reader retains at most its own last snapshot.
 //!
 //! Both [`MwRcu::reader`] and [`MwRcu::uncached_reader`] register a cache-aligned reader slot in
-//! `swmr-cell`. Dropped handles do not unregister the slot directly; dead slots are removed when
-//! the aggregator runs `SwmrCell::collect`, which happens on publication once retired garbage
-//! exceeds the collection threshold and on an idle pass woken by the handle drop. Reuse one handle
-//! per reader thread instead of creating one per read.
+//! `swmr-cell`. Dropped handles do not unregister the slot directly; dead slots are pruned
+//! opportunistically when other handles register and when the aggregator runs cell collection,
+//! which happens on publication once retired garbage exceeds the collection threshold and on an
+//! idle pass woken by the handle drop. Reuse one handle per reader thread instead of creating one
+//! per read.
 //!
-//! Queued and superseded values are dropped on the aggregator thread. A published snapshot is
-//! dropped by the thread that releases its last `Arc` reference, which can be a cached reader.
-//! `T::drop` must not panic on the aggregator thread.
+//! Queued and superseded values are dropped on the aggregator thread. Retired published snapshots
+//! are released during cell collection on the aggregator thread, or with the cell's shared state
+//! when the last reader handle drops after container shutdown. The thread releasing the last `Arc`
+//! reference runs `T::drop`, which must not panic on the aggregator thread.
 //!
 //! No `unsafe` code in this crate; safety is delegated to `rtrb` and `swmr-cell`.
 //!
@@ -103,7 +106,10 @@ use std::{
     time::Duration,
 };
 
-use swmr_cell::{LocalReader as CellLocalReader, PinGuard, SwmrCell, SwmrReaderFactory};
+use swmr_cell::{
+    Accelerated, Backend, LocalReader as CellLocalReader, PinGuard, Portable, SwmrCell,
+    SwmrReaderFactory,
+};
 
 /// Default per-writer SPSC ring capacity; see [`MwRcuBuilder::capacity`].
 const DEFAULT_CAPACITY: usize = 512;
@@ -122,21 +128,100 @@ const DEFAULT_AUTO_RECLAIM_THRESHOLD: NonZeroUsize = match NonZeroUsize::new(4) 
 /// picked up in ~µs, while idle periods still park within one burst.
 const ADAPTIVE_SPIN_HINTS: u32 = 256;
 
+/// Reader handle bound to the backend selected when the cell was built.
+enum CellReader<T: 'static> {
+    Portable(CellLocalReader<Arc<T>, Portable>),
+    Accelerated(CellLocalReader<Arc<T>, Accelerated>),
+}
+
+impl<T: 'static> CellReader<T> {
+    fn version(&self) -> usize {
+        match self {
+            Self::Portable(reader) => reader.version(),
+            Self::Accelerated(reader) => reader.version(),
+        }
+    }
+
+    fn pin(&self) -> CellPinGuard<'_, T> {
+        match self {
+            Self::Portable(reader) => CellPinGuard::Portable(reader.pin()),
+            Self::Accelerated(reader) => CellPinGuard::Accelerated(reader.pin()),
+        }
+    }
+}
+
+/// Pinned snapshot guard for the selected backend.
+enum CellPinGuard<'a, T: 'static> {
+    Portable(PinGuard<'a, Arc<T>, Portable>),
+    Accelerated(PinGuard<'a, Arc<T>, Accelerated>),
+}
+
+impl<T: 'static> CellPinGuard<'_, T> {
+    fn version(&self) -> usize {
+        match self {
+            Self::Portable(guard) => guard.version(),
+            Self::Accelerated(guard) => guard.version(),
+        }
+    }
+}
+
+impl<T: 'static> Clone for CellPinGuard<'_, T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Portable(guard) => Self::Portable(guard.clone()),
+            Self::Accelerated(guard) => Self::Accelerated(guard.clone()),
+        }
+    }
+}
+
+impl<T: 'static> std::ops::Deref for CellPinGuard<'_, T> {
+    type Target = Arc<T>;
+
+    fn deref(&self) -> &Arc<T> {
+        match self {
+            Self::Portable(guard) => guard,
+            Self::Accelerated(guard) => guard,
+        }
+    }
+}
+
+/// Factory for reader handles sharing the selected backend.
+enum CellReaderFactory<T: 'static> {
+    Portable(SwmrReaderFactory<Arc<T>, Portable>),
+    Accelerated(SwmrReaderFactory<Arc<T>, Accelerated>),
+}
+
+impl<T: 'static> CellReaderFactory<T> {
+    fn local_reader(&self) -> CellReader<T> {
+        match self {
+            Self::Portable(factory) => CellReader::Portable(factory.local_reader()),
+            Self::Accelerated(factory) => CellReader::Accelerated(factory.local_reader()),
+        }
+    }
+}
+
+/// Probe OS-accelerated barriers once per process.
+fn accelerated_backend() -> Option<Accelerated> {
+    static ACCELERATED: OnceLock<Option<Accelerated>> = OnceLock::new();
+    *ACCELERATED.get_or_init(|| Accelerated::try_init().ok())
+}
+
 /// Reader handle bound to one thread whose cache-hit path is wait-free. Create
 /// one per reader thread via [`MwRcu::reader`] and reuse it.
 ///
 /// The handle caches the last snapshot it observed as an `Arc`, so a read whose
 /// version is still current costs one atomic load plus a dereference. A new
-/// publication refreshes through `swmr-cell`'s read-preferred pin loop, which may
-/// retry if a concurrent publication reclaimed the observed version before
-/// validation. A reader that stops reading keeps its last snapshot alive (one
-/// snapshot per idle reader); call [`Reader::release`] to hand it back immediately.
+/// publication refreshes through `swmr-cell`'s pin loop, which may retry if a
+/// concurrent publication reclaimed the observed version before validation. A reader that stops
+/// reading keeps its last snapshot alive (one snapshot per idle reader); call [`Reader::release`]
+/// to hand it back immediately.
 ///
 /// Each handle registers a cache-aligned reader slot in `swmr-cell` on creation.
-/// Dead slots are removed by aggregator collection on publication or on an idle
-/// pass after handle drop; reuse one handle per thread to avoid slot accumulation.
+/// Dead slots are pruned on later reader registration and by aggregator
+/// collection on publication or an idle pass after handle drop; reuse one
+/// handle per thread to avoid slot accumulation.
 pub struct Reader<T: 'static> {
-    local: CellLocalReader<Arc<T>, true>,
+    local: CellReader<T>,
     cached: Option<Arc<T>>,
     cached_version: usize,
     // Declared after `local`: fields drop in declaration order, so the slot's
@@ -145,7 +230,7 @@ pub struct Reader<T: 'static> {
 }
 
 impl<T: 'static> Reader<T> {
-    fn new(local: CellLocalReader<Arc<T>, true>, cleanup: ReaderSlotCleanup) -> Self {
+    fn new(local: CellReader<T>, cleanup: ReaderSlotCleanup) -> Self {
         let (cached, cached_version) = {
             let guard = local.pin();
             (Arc::clone(&*guard), guard.version())
@@ -161,8 +246,8 @@ impl<T: 'static> Reader<T> {
     /// Return the current snapshot. When the publication version is unchanged,
     /// this is wait-free: one atomic load plus a dereference of the cached `Arc`,
     /// with no shared-memory write or retry. A new publication refreshes through
-    /// the read-preferred pin loop, which may retry if a concurrent publication
-    /// reclaimed the observed version before validation.
+    /// the cell pin loop, which may retry if a concurrent publication reclaimed
+    /// the observed version before validation.
     #[inline]
     pub fn pin(&mut self) -> ReadGuard<'_, T> {
         if self.local.version() != self.cached_version {
@@ -186,8 +271,8 @@ impl<T: 'static> Reader<T> {
     }
 
     /// Drop the cached snapshot so an idle reader no longer keeps one alive. The
-    /// next [`pin`](Reader::pin) reloads through the read-preferred pin. Dropping
-    /// the last reference runs `T::drop` on the calling thread.
+    /// next [`pin`](Reader::pin) reloads from the cell. Dropping the last reference
+    /// runs `T::drop` on the calling thread.
     pub fn release(&mut self) {
         self.cached = None;
         self.cached_version = usize::MAX;
@@ -197,26 +282,27 @@ impl<T: 'static> Reader<T> {
 /// Thread-bound reader that retains no snapshot after its guards are dropped.
 ///
 /// This trades the cached reader's fast path for lower memory retention with large
-/// snapshots. Each first [`pin`](UncachedReader::pin) executes `swmr-cell`'s
-/// read-preferred pin loop, which may retry while a concurrent publication keeps
-/// reclaiming the observed version before validation; nested pins and guard clones
+/// snapshots. Each first [`pin`](UncachedReader::pin) executes `swmr-cell`'s pin
+/// loop, which may retry while a concurrent publication keeps reclaiming the
+/// observed version before validation; nested pins and guard clones
 /// reuse the active pin without looping. A live guard protects its version and
 /// blocks reclamation of versions retired after it, so long-lived guards can retain
 /// a run of publication history.
 ///
 /// Each handle registers a cache-aligned reader slot in `swmr-cell` on creation.
-/// Dead slots are removed by aggregator collection on publication or on an idle
-/// pass after handle drop; reuse one handle per thread.
+/// Dead slots are pruned on later reader registration and by aggregator
+/// collection on publication or an idle pass after handle drop; reuse one handle
+/// per thread.
 pub struct UncachedReader<T: 'static> {
-    local: CellLocalReader<Arc<T>, true>,
+    local: CellReader<T>,
     // Declared after `local`: see `Reader::_slot_cleanup`.
     _slot_cleanup: ReaderSlotCleanup,
 }
 
 impl<T: 'static> UncachedReader<T> {
     /// Pin and return the current snapshot. Nested pins on one reader are allowed
-    /// and reuse the active pin; a first pin runs the read-preferred pin loop and
-    /// may retry if the observed version was reclaimed before validation.
+    /// and reuse the active pin; a first pin runs the cell pin loop and may retry
+    /// if the observed version was reclaimed before validation.
     #[inline]
     pub fn pin(&self) -> UncachedReadGuard<'_, T> {
         UncachedReadGuard {
@@ -236,7 +322,7 @@ impl<T: 'static> UncachedReader<T> {
 #[derive(Clone)]
 #[must_use]
 pub struct UncachedReadGuard<'a, T: 'static> {
-    guard: PinGuard<'a, Arc<T>, true>,
+    guard: CellPinGuard<'a, T>,
 }
 
 impl<T: 'static> std::ops::Deref for UncachedReadGuard<'_, T> {
@@ -244,7 +330,7 @@ impl<T: 'static> std::ops::Deref for UncachedReadGuard<'_, T> {
 
     #[inline]
     fn deref(&self) -> &T {
-        self.guard.as_ref().as_ref()
+        &self.guard
     }
 }
 
@@ -378,8 +464,8 @@ impl<T> Shared<T> {
 }
 
 /// Signals the aggregator that a reader handle was dropped and its `swmr-cell`
-/// slot is now dead. `SwmrCell::collect` removes dead slots; it runs on
-/// publication and on an aggregator idle pass after this signal wakes it.
+/// slot is now dead. Cell collection removes dead slots; the aggregator runs it
+/// on publication and on an idle pass after this signal wakes it.
 struct ReaderSlotCleanup {
     pending: Arc<AtomicUsize>,
     aggregator: Thread,
@@ -455,11 +541,6 @@ impl<T> MwRcuBuilder<T> {
 impl<T: Send + Sync + 'static> MwRcuBuilder<T> {
     /// Create the container and start the background aggregator thread.
     pub fn build(self, initial: T) -> MwRcu<T> {
-        let cell = SwmrCell::builder()
-            .read_preferred()
-            .auto_reclaim_threshold(Some(self.auto_reclaim_threshold.get()))
-            .build(Arc::new(initial));
-        let factory = cell.reader_factory();
         let shared = Arc::new(Shared {
             registry: Mutex::new(Vec::new()),
             shutdown: AtomicBool::new(false),
@@ -469,17 +550,23 @@ impl<T: Send + Sync + 'static> MwRcuBuilder<T> {
             pending_reader_cleanup: Arc::new(AtomicUsize::new(0)),
             auto_reclaim_threshold: self.auto_reclaim_threshold,
         });
-        let aggregator = std::thread::Builder::new()
-            .name("mw-rcu-aggregator".into())
-            .spawn({
-                let shared = Arc::clone(&shared);
-                move || aggregator_loop(cell, &shared)
-            })
-            .expect("spawn aggregator thread");
-        shared
-            .aggregator
-            .set(aggregator.thread().clone())
-            .expect("aggregator handle slot is empty");
+        let initial = Arc::new(initial);
+        let threshold = Some(self.auto_reclaim_threshold.get());
+        let (factory, aggregator) = if let Some(backend) = accelerated_backend() {
+            let cell = SwmrCell::builder()
+                .with_backend(backend)
+                .auto_reclaim_threshold(threshold)
+                .build(initial);
+            let factory = CellReaderFactory::Accelerated(cell.reader_factory());
+            (factory, spawn_aggregator(cell, &shared))
+        } else {
+            let cell = SwmrCell::builder()
+                .with_backend(Portable)
+                .auto_reclaim_threshold(threshold)
+                .build(initial);
+            let factory = CellReaderFactory::Portable(cell.reader_factory());
+            (factory, spawn_aggregator(cell, &shared))
+        };
         MwRcu {
             shared,
             factory,
@@ -496,7 +583,7 @@ impl<T: Send + Sync + 'static> MwRcuBuilder<T> {
 /// drop all writers before dropping the container.
 pub struct MwRcu<T: Send + Sync + 'static> {
     shared: Arc<Shared<T>>,
-    factory: SwmrReaderFactory<Arc<T>, true>,
+    factory: CellReaderFactory<T>,
     aggregator: Option<JoinHandle<()>>,
 }
 
@@ -624,11 +711,33 @@ fn drain_latest<T>(consumer: &mut rtrb::Consumer<T>, superseded: &mut Vec<T>) ->
     latest
 }
 
-fn aggregator_loop<T>(mut cell: SwmrCell<Arc<T>, true>, shared: &Shared<T>) {
+fn spawn_aggregator<T, B>(cell: SwmrCell<Arc<T>, B>, shared: &Arc<Shared<T>>) -> JoinHandle<()>
+where
+    T: Send + Sync + 'static,
+    B: Backend + 'static,
+{
+    let shared_for_thread = Arc::clone(shared);
+    let handle = std::thread::Builder::new()
+        .name("mw-rcu-aggregator".into())
+        .spawn(move || aggregator_loop(cell, &shared_for_thread))
+        .expect("spawn aggregator thread");
+    shared
+        .aggregator
+        .set(handle.thread().clone())
+        .expect("aggregator handle slot is empty");
+    handle
+}
+
+fn aggregator_loop<T, B>(mut cell: SwmrCell<Arc<T>, B>, shared: &Shared<T>)
+where
+    T: 'static,
+    B: Backend,
+{
     let mut superseded: Vec<T> = Vec::new();
     // Set when the previous pass found work; entitles the next empty pass to a
     // bounded spin instead of a full sleep.
     let mut was_active = false;
+    let mut reclaim_retry = false;
     loop {
         // Observe shutdown before draining: once it is visible, this pass covers
         // every push from writers that closed before `MwRcu::drop`. Loading it
@@ -658,15 +767,32 @@ fn aggregator_loop<T>(mut cell: SwmrCell<Arc<T>, true>, shared: &Shared<T>) {
         if let Some(value) = latest {
             // A pass publishes its final state. Values from earlier rings in the
             // same pass are already superseded and do not need their own version.
-            cell.store(Arc::new(value));
+            if cell.try_store(Arc::new(value)).is_err() {
+                // Publication committed before automatic reclamation failed;
+                // retired snapshots remain queued. Retry collection only.
+                reclaim_retry = true;
+            }
+            if reclaim_retry && cell.try_collect().is_ok() {
+                reclaim_retry = false;
+            }
             was_active = true;
             continue; // Busy while work remains; no sleep between busy passes.
         }
-        // Dead reader slots are removed only by `SwmrCell::collect`. Trigger it
-        // on an empty pass so an idle container does not retain slots after
-        // reader handles were dropped; busy passes collect via publication GC.
-        if shared.pending_reader_cleanup.swap(0, Ordering::AcqRel) > 0 {
-            cell.collect();
+        // Dead reader slots are removed only by cell collection. Trigger it on
+        // an empty pass so an idle container does not retain slots after reader
+        // handles were dropped; busy passes collect via publication GC.
+        let reader_cleanup = shared.pending_reader_cleanup.swap(0, Ordering::AcqRel) > 0;
+        if reader_cleanup || reclaim_retry {
+            if cell.try_collect().is_ok() {
+                reclaim_retry = false;
+            } else {
+                reclaim_retry = true;
+                if reader_cleanup {
+                    shared
+                        .pending_reader_cleanup
+                        .fetch_add(1, Ordering::Release);
+                }
+            }
         }
         if shutdown {
             return;
@@ -1153,6 +1279,7 @@ mod tests {
 
     #[test]
     fn uncached_reader_releases_old_snapshots() {
+        const PUBLICATIONS: u64 = 8;
         let initial = Arc::new(0u64);
         let initial_weak = Arc::downgrade(&initial);
         let rcu = MwRcu::new(Arc::clone(&initial));
@@ -1166,21 +1293,24 @@ mod tests {
         drop(nested);
         drop(outer);
 
+        // swmr-cell retains the newest two generations and starts automatic
+        // reclamation after the configured retirement threshold. Wait for each
+        // publication so aggregator coalescing does not merge these stores.
         let mut writer = rcu.writer();
-        writer.store(Arc::new(1)).unwrap();
-        drop(writer);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if **reader.pin() == 1 {
-                break;
+        for value in 1..=PUBLICATIONS {
+            writer.store(Arc::new(value)).unwrap();
+            while **reader.pin() != value {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "value never became visible"
+                );
+                std::thread::sleep(DEFAULT_IDLE_TICK);
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "value never became visible"
-            );
-            std::thread::sleep(DEFAULT_IDLE_TICK);
         }
+        drop(writer);
 
+        assert!(initial_weak.upgrade().is_none());
         drop(rcu);
         assert!(initial_weak.upgrade().is_none());
     }

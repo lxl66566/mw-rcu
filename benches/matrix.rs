@@ -1,6 +1,6 @@
 //! Reader/writer matrix: aggregate throughput across writer x reader
 //! configurations for mw-rcu, arc-swap (guard load and thread-local `Cache`),
-//! and smr-swap (write-preferred and read-preferred).
+//! and smr-swap (Portable and Accelerated barriers).
 //!
 //! Each bench entry is one round. Persistent worker threads (created in the
 //! setup thunk, outside the timed region) wait on a shared barrier; the body
@@ -30,7 +30,7 @@
 use std::{
     hint::black_box,
     sync::{
-        Arc, Barrier,
+        Arc, Barrier, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -39,10 +39,15 @@ use std::{
 use arc_swap::{ArcSwap, Cache};
 use lfrlock::LfrLock;
 use mw_rcu::MwRcu;
-use smr_swap::SmrSwap;
+use smr_swap::{Accelerated, Backend as BarrierBackend, SmrSwap};
 
 /// Keep benchmark results independent of the library default.
 const MW_RCU_CAPACITY: usize = 8192;
+
+fn accelerated_backend() -> Option<Accelerated> {
+    static ACCELERATED: OnceLock<Option<Accelerated>> = OnceLock::new();
+    *ACCELERATED.get_or_init(|| Accelerated::try_init().ok())
+}
 
 /// Snapshots each writer publishes per round.
 const WRITES_PER_ROUND: u64 = 1;
@@ -79,8 +84,8 @@ enum Backend {
     MwRcu,
     ArcSwap,
     ArcSwapCache,
-    SmrSwap,
-    SmrSwapReadPreferred,
+    SmrSwapPortable,
+    SmrSwapAccelerated,
 }
 
 impl Backend {
@@ -88,8 +93,8 @@ impl Backend {
         Self::MwRcu,
         Self::ArcSwap,
         Self::ArcSwapCache,
-        Self::SmrSwap,
-        Self::SmrSwapReadPreferred,
+        Self::SmrSwapPortable,
+        Self::SmrSwapAccelerated,
     ];
 
     fn name(self) -> &'static str {
@@ -97,8 +102,8 @@ impl Backend {
             Self::MwRcu => "mw-rcu",
             Self::ArcSwap => "arc-swap",
             Self::ArcSwapCache => "arc-swap-cache",
-            Self::SmrSwap => "smr-swap-write-preferred",
-            Self::SmrSwapReadPreferred => "smr-swap-read-preferred",
+            Self::SmrSwapPortable => "smr-swap-portable",
+            Self::SmrSwapAccelerated => "smr-swap-accelerated",
         }
     }
 
@@ -107,8 +112,8 @@ impl Backend {
             Self::MwRcu => harness_mw_rcu(writers, readers),
             Self::ArcSwap => harness_arc_swap(writers, readers),
             Self::ArcSwapCache => harness_arc_swap_cache(writers, readers),
-            Self::SmrSwap => harness_smr_swap_write_preferred(writers, readers),
-            Self::SmrSwapReadPreferred => harness_smr_swap_read_preferred(writers, readers),
+            Self::SmrSwapPortable => harness_smr_swap_portable(writers, readers),
+            Self::SmrSwapAccelerated => harness_smr_swap_accelerated(writers, readers),
         }
     }
 }
@@ -336,8 +341,8 @@ fn harness_arc_swap_cache(writers: usize, readers: usize) -> Harness {
 /// smr-swap with a single writer: it owns the container outright and stores
 /// without locking. `LocalReader` only holds a weak reference to the shared
 /// state, so every reader handle is created before the container moves.
-fn harness_smr_single<const RP: bool>(
-    container: SmrSwap<u64, RP>,
+fn harness_smr_single<B: BarrierBackend + 'static>(
+    container: SmrSwap<u64, B>,
     readers: usize,
     kind: &'static str,
 ) -> Harness {
@@ -351,7 +356,7 @@ fn harness_smr_single<const RP: bool>(
         format!("matrix-smr-{kind}-w0"),
         move || {
             let mut container = container;
-            move |payload| container.store(payload)
+            move |payload| container.try_store(payload).expect("smr-swap store")
         },
     ));
     for (i, local) in locals.into_iter().enumerate() {
@@ -379,8 +384,8 @@ fn harness_smr_single<const RP: bool>(
 /// smr-swap with multiple writers: `lfrlock` is the multi-writer wrapper built
 /// on smr-swap, keeping reads lock-free and serializing only writes on its
 /// internal `Mutex`.
-fn harness_smr_multi<const RP: bool>(
-    lock: LfrLock<u64, RP>,
+fn harness_smr_multi<B: BarrierBackend + 'static>(
+    lock: LfrLock<u64, B>,
     writers: usize,
     readers: usize,
     kind: &'static str,
@@ -397,7 +402,7 @@ fn harness_smr_multi<const RP: bool>(
             format!("matrix-smr-{kind}-w{i}"),
             move || {
                 let lock = factory.create();
-                move |payload| lock.store(payload)
+                move |payload| lock.try_store(payload).expect("lfrlock store")
             },
         ));
     }
@@ -427,23 +432,32 @@ fn harness_smr_multi<const RP: bool>(
     }
 }
 
-/// smr-swap write-preferred: a single writer owns the container directly, more
-/// writers go through `lfrlock`.
-fn harness_smr_swap_write_preferred(writers: usize, readers: usize) -> Harness {
+/// smr-swap Portable: a single writer owns the container directly, more writers
+/// go through `lfrlock`.
+fn harness_smr_swap_portable(writers: usize, readers: usize) -> Harness {
     if writers == 1 {
-        harness_smr_single(SmrSwap::new(0u64), readers, "write")
+        harness_smr_single(SmrSwap::new(0u64), readers, "portable")
     } else {
-        harness_smr_multi(LfrLock::new(0u64), writers, readers, "write")
+        harness_smr_multi(LfrLock::new(0u64), writers, readers, "portable")
     }
 }
 
-/// smr-swap read-preferred: a single writer owns the container directly, more
-/// writers go through `lfrlock`.
-fn harness_smr_swap_read_preferred(writers: usize, readers: usize) -> Harness {
+/// smr-swap Accelerated: a single writer owns the container directly, more
+/// writers go through `lfrlock`. Falls back to Portable when the OS backend is
+/// unavailable.
+fn harness_smr_swap_accelerated(writers: usize, readers: usize) -> Harness {
+    let Some(backend) = accelerated_backend() else {
+        return harness_smr_swap_portable(writers, readers);
+    };
     if writers == 1 {
-        harness_smr_single(SmrSwap::new_read_preferred(0u64), readers, "read")
+        harness_smr_single(SmrSwap::with_backend(0u64, backend), readers, "accelerated")
     } else {
-        harness_smr_multi(LfrLock::new_read_preferred(0u64), writers, readers, "read")
+        harness_smr_multi(
+            LfrLock::with_backend(0u64, backend),
+            writers,
+            readers,
+            "accelerated",
+        )
     }
 }
 

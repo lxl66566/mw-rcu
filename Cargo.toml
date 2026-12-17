@@ -28,12 +28,12 @@ name    = "tail"
 
 [dependencies]
 rtrb      = "0.4"
-swmr-cell = { version = "0.3", default-features = false, features = ["std"] }
+swmr-cell = { version = "0.4", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 arc-swap   = "1"
-lfrlock    = "0.3"
-smr-swap   = "0.10"
+lfrlock    = "0.4"
+smr-swap   = "0.11"
 tourbillon = "0.4.1"
 
 [dev-dependencies.cargo-husky]

@@ -1,18 +1,72 @@
 //! Benchmarks: mw-rcu hot paths against arc-swap (guard load, Cache) and
-//! smr-swap (read_preferred pin), all in the same binary.
+//! smr-swap (accelerated pin, portable fallback), all in the same binary.
 //!
 //! Thread-bound handles (readers, writers, caches) live in a thread-local
 //! fixture so per-iteration cost excludes construction. The measured contract
 //! is the full read: guard creation, deref, and drop.
 
-use std::{cell::RefCell, hint::black_box, sync::Arc};
+use std::{
+    cell::RefCell,
+    hint::black_box,
+    sync::{Arc, OnceLock},
+};
 
 use arc_swap::{ArcSwap, Cache};
 use mw_rcu::MwRcu;
-use smr_swap::SmrSwap;
+use smr_swap::{Accelerated, SmrSwap};
 
 /// Keep benchmark results independent of the library default.
 const MW_RCU_CAPACITY: usize = 8192;
+
+fn accelerated_backend() -> Option<Accelerated> {
+    static ACCELERATED: OnceLock<Option<Accelerated>> = OnceLock::new();
+    *ACCELERATED.get_or_init(|| Accelerated::try_init().ok())
+}
+
+enum SmrFixture {
+    Portable {
+        _swap: SmrSwap<u64>,
+        reader: smr_swap::LocalReader<u64>,
+    },
+    Accelerated {
+        _swap: SmrSwap<u64, Accelerated>,
+        reader: smr_swap::LocalReader<u64, Accelerated>,
+    },
+}
+
+impl SmrFixture {
+    fn new() -> Self {
+        if let Some(backend) = accelerated_backend() {
+            let swap = SmrSwap::with_backend(0, backend);
+            let reader = swap.local_reader();
+            Self::Accelerated {
+                _swap: swap,
+                reader,
+            }
+        } else {
+            let swap = SmrSwap::new(0);
+            let reader = swap.local_reader();
+            Self::Portable {
+                _swap: swap,
+                reader,
+            }
+        }
+    }
+
+    #[inline]
+    fn read(&self) {
+        match self {
+            Self::Portable { reader, .. } => {
+                let guard = reader.load();
+                black_box(&*guard);
+            },
+            Self::Accelerated { reader, .. } => {
+                let guard = reader.load();
+                black_box(&*guard);
+            },
+        }
+    }
+}
 
 struct Fixtures {
     /// Held alive so the aggregator thread outlives the reader/writer handles.
@@ -23,9 +77,7 @@ struct Fixtures {
     // Shared container for the Cache handle; the cache clones the Arc handle once.
     arc: Arc<ArcSwap<u64>>,
     cache: Cache<Arc<ArcSwap<u64>>, Arc<u64>>,
-    /// Held alive because `LocalReader` borrows its cell's shared state only weakly.
-    _smr: SmrSwap<u64, true>,
-    smr_reader: smr_swap::LocalReader<u64, true>,
+    smr: SmrFixture,
     // Monotonic store counter used as the store payload. Distinct increasing values
     // let the visibility bench wait on the published value, not the version counter.
     next_version: usize,
@@ -39,8 +91,7 @@ impl Fixtures {
         let rcu_writer = rcu.writer();
         let arc = Arc::new(ArcSwap::new(Arc::new(0u64)));
         let cache = Cache::new(Arc::clone(&arc));
-        let smr = SmrSwap::new_read_preferred(0);
-        let smr_reader = smr.local_reader();
+        let smr = SmrFixture::new();
         Self {
             _rcu: rcu,
             rcu_reader,
@@ -48,8 +99,7 @@ impl Fixtures {
             rcu_writer,
             arc,
             cache,
-            _smr: smr,
-            smr_reader,
+            smr,
             next_version: 0,
         }
     }
@@ -91,11 +141,10 @@ fn read_arc_swap_cache() {
     });
 }
 
-#[tourbillon::bench(name = "read/smr-swap-read-preferred")]
+#[tourbillon::bench(name = "read/smr-swap-accelerated")]
 fn read_smr_swap() {
     FX.with_borrow_mut(|fx| {
-        let guard = fx.smr_reader.load();
-        black_box(&*guard);
+        fx.smr.read();
     });
 }
 

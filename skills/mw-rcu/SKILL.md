@@ -49,7 +49,7 @@ For large `T`, store `Arc<P>` or `Box<P>` so the rings contain pointers. Creatin
 
 ## Manage handles
 
-Create one `Writer` per writer thread and one reader handle per reader thread. A writer can move between threads but cannot be shared concurrently. Handles belong in worker state rather than per-operation loops. Creating a reader handle registers a slot in `swmr-cell`; dead slots are reclaimed by aggregator collection on publication or an idle pass woken by the handle drop, so creating and dropping handles in loops retains slots until then.
+Create one `Writer` per writer thread and one reader handle per reader thread. A writer can move between threads but cannot be shared concurrently. Handles belong in worker state rather than per-operation loops. Creating a reader handle registers a slot in `swmr-cell`; dead slots are pruned on later reader registration and by aggregator collection on publication or an idle pass woken by the handle drop, so creating and dropping handles in loops retains slots until then.
 
 | Handle | Read call | Retention and use |
 | --- | --- | --- |

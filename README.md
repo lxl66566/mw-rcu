@@ -35,7 +35,7 @@ Create and reuse one `Writer` per writer thread and one `Reader` per reader thre
 ### Progress guarantees
 
 - Cached `Reader::pin` hit (publication version unchanged): one atomic version load and a dereference of the cached `Arc`. This path is wait-free: no shared-memory write, lock, or retry loop.
-- Cached `Reader::pin` refresh (new publication): runs `swmr-cell`'s read-preferred pin loop (store the reader's active version, light barrier, validate against `min_active_version`, capture the pointer). It retries if a concurrent publication reclaimed the observed version before validation, so it has no fixed step bound under continuous publication; it never waits on another reader.
+- Cached `Reader::pin` refresh (new publication): runs `swmr-cell`'s pin loop (store the reader's active version, reader-side barrier, validate against the reclamation bound, capture the pointer). It retries if a concurrent publication reclaimed the observed version before validation, so it has no fixed step bound under continuous publication; it never waits on another reader.
 - `UncachedReader::pin`: a first pin runs the same revalidation loop on every read; nested pins and guard clones reuse the active pin without looping.
 - `Reader::version()` and `UncachedReader::version()` are one atomic load.
 - `Writer::store` submission: a bounded SPSC enqueue with no locks, CAS, or inter-writer coordination while the writer's ring has space. A full ring blocks the call (spins and yields) until the aggregator drains a slot; progress then depends on the aggregator being scheduled. Once shutdown is observed, `store` returns `Err(value)`.
@@ -45,8 +45,8 @@ Create and reuse one `Writer` per writer thread and one `Reader` per reader thre
 - Stores are asynchronous and have no hard visibility deadline.
 - The aggregator publishes only the final snapshot drained in each pass. Intermediate stores may never become visible. Per-writer FIFO applies only to the observed subsequence, with no cross-writer order guarantee.
 - `Reader` caches a snapshot for fast reads and retains it until the next read, `release()`, or drop. `uncached_reader()` pins on every read and retains no snapshot after its guards drop; long-lived guards can retain publication history.
-- Each `reader()` or `uncached_reader()` call registers a cache-aligned reader slot in `swmr-cell`. Dropped handles do not unregister the slot directly; dead slots are removed when the aggregator runs `SwmrCell::collect`, on publication once retired garbage exceeds the collection threshold or on an idle pass woken by the handle drop. Reuse one handle per thread; creating and dropping handles in a loop retains dead slots until collection runs.
-- Queued and superseded values drop on the aggregator thread. `T::drop` must not panic there. The last reader of a published snapshot may drop it instead.
+- Each `reader()` or `uncached_reader()` call registers a cache-aligned reader slot in `swmr-cell`. Dropped handles do not unregister the slot directly; dead slots are pruned opportunistically when other handles register and when the aggregator runs cell collection (`try_collect`), on publication once retired garbage exceeds the collection threshold or on an idle pass woken by the handle drop. Reuse one handle per thread; creating and dropping handles in a loop retains dead slots until cleanup runs.
+- Queued and superseded values drop on the aggregator thread. `T::drop` must not panic there. Retired published snapshots drop during cell collection on the aggregator thread; retirements still queued at container shutdown are released after the last reader handle drops, and the last reader of a published snapshot may drop it instead.
 
 ## Configuration
 
@@ -69,13 +69,13 @@ Cache refreshes and uncached reads use Linux `membarrier` when available. Other 
 
 ## Benchmarks
 
-`cargo bench` compares against `arc-swap` (guard load, thread-local `Cache`) and `smr-swap` (write-preferred and read-preferred pins). Representative numbers on a 16-core/32-thread x86_64 (SMT, frequency scaling active, so absolute numbers vary between runs):
+`cargo bench` compares against `arc-swap` (guard load, thread-local `Cache`) and `smr-swap` (Portable and Accelerated pins). Representative numbers on a 16-core/32-thread x86_64 (SMT, frequency scaling active, so absolute numbers vary between runs):
 
 ```text
 read/mw-rcu                  3.6 ns
 read/mw-rcu-uncached         3.8 ns
 read/arc-swap-cache          2.8 ns
-read/smr-swap-read-preferred 3.8 ns
+read/smr-swap-accelerated    3.8 ns
 read/arc-swap-load           5.1 ns
 write/mw-rcu-store           6.6 ns
 write/mw-rcu-visibility      ~2.7 µs (continuous stores, aggregator spin)
@@ -112,7 +112,7 @@ cargo bench --bench tail -- --max-time 3s --max-suite-time 10s
 
 `benches/matrix.rs` measures aggregate throughput (ops/s summed across all threads) across writer × reader configurations, with every backend running the same shape of workload. Each round every writer publishes one snapshot and every reader performs 262,144 pin+load cycles, so the workload is read-heavy and the write volume is small enough to compare directly. Workers synchronize through a blocking barrier: the body parks instead of spinning, so configurations that oversubscribe the 16 physical cores still measure container throughput rather than scheduler timeslices. Dense store bursts are measured by `benches/dense.rs` instead of this matrix: mw-rcu's store is asynchronous and its aggregator publishes at most one final snapshot per pass, so most of a burst is coalesced, while arc-swap and smr-swap apply every store synchronously. The cached `arc-swap` backend gives each reader its own `Cache`. smr-swap has a single writer handle: one writer owns the container outright, more writers go through `lfrlock` (the multi-writer wrapper built on smr-swap, which keeps reads lock-free and serializes writes on its internal mutex).
 
-| Config | mw-rcu | arc-swap | arc-swap-cache | smr-swap (write-pref) | smr-swap (read-pref) |
+| Config | mw-rcu | arc-swap | arc-swap-cache | smr-swap (Portable) | smr-swap (Accelerated) |
 |--------|--------|----------|----------------|-----------------------|----------------------|
 | 1w × 1r | 2.49 Gelem/s | 330 Melem/s | 2.46 Gelem/s | 780 Melem/s | 1.00 Gelem/s |
 | 1w × 8r | 18.88 Gelem/s | 1.93 Gelem/s | 10.27 Gelem/s | 4.90 Gelem/s | 6.35 Gelem/s |
@@ -124,7 +124,7 @@ cargo bench --bench tail -- --max-time 3s --max-suite-time 10s
 | 16w × 16r | 14.48 Gelem/s | 2.79 Gelem/s | 15.52 Gelem/s | 3.79 Gelem/s | 7.36 Gelem/s |
 | 32w × 32r | 16.19 Gelem/s | 3.33 Gelem/s | 16.23 Gelem/s | 7.50 Gelem/s | 8.30 Gelem/s |
 
-The cached `arc-swap` reader and mw-rcu's reader are level across the matrix: both revalidate a cached snapshot with one atomic load and dereference it without a refcount operation, reaching ~16 Gelem/s with 32 readers. mw-rcu stays 4x–6x ahead of `arc-swap` guard loads and ahead of read-preferred smr-swap in the read-heavy rows. Write-preferred smr-swap loses ground once multiple writers contend through `lfrlock`. Above 16 readers the rows oversubscribe the 16 physical cores, so aggregate throughput plateaus rather than scaling linearly; a run-to-run spread of tens of percent is normal on a frequency-scaled machine.
+The cached `arc-swap` reader and mw-rcu's reader are level across the matrix: both revalidate a cached snapshot with one atomic load and dereference it without a refcount operation, reaching ~16 Gelem/s with 32 readers. mw-rcu stays 4x–6x ahead of `arc-swap` guard loads and ahead of accelerated smr-swap in the read-heavy rows. Portable smr-swap loses ground once multiple writers contend through `lfrlock`. Above 16 readers the rows oversubscribe the 16 physical cores, so aggregate throughput plateaus rather than scaling linearly; a run-to-run spread of tens of percent is normal on a frequency-scaled machine.
 
 ## License
 
