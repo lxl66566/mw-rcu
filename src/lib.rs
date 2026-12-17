@@ -128,6 +128,16 @@ const DEFAULT_AUTO_RECLAIM_THRESHOLD: NonZeroUsize = match NonZeroUsize::new(4) 
 /// picked up in ~µs, while idle periods still park within one burst.
 const ADAPTIVE_SPIN_HINTS: u32 = 256;
 
+/// Pause-hint attempts on a full writer ring before yielding to the scheduler.
+/// The aggregator usually frees a slot within a few hundred nanoseconds, so
+/// spinning briefly avoids a yield syscall on short backpressure spikes.
+const BACKPRESSURE_SPIN_HINTS: u32 = 64;
+
+/// Places a field on its own cache line so aggregator writes to unrelated
+/// fields do not invalidate the atomics read on the writer hot path.
+#[repr(align(64))]
+struct CacheLine<T>(T);
+
 /// Reader handle bound to the backend selected when the cell was built.
 enum CellReader<T: 'static> {
     Portable(CellLocalReader<Arc<T>, Portable>),
@@ -251,15 +261,28 @@ impl<T: 'static> Reader<T> {
     #[inline]
     pub fn pin(&mut self) -> ReadGuard<'_, T> {
         if self.local.version() != self.cached_version {
-            let guard = self.local.pin();
-            self.cached = Some(Arc::clone(&*guard));
-            self.cached_version = guard.version();
+            return self.refresh();
         }
         ReadGuard {
             cached: self
                 .cached
                 .as_ref()
                 .expect("version match implies a cached snapshot"),
+        }
+    }
+
+    /// Refresh the cached snapshot after a publication or release. Kept out of
+    /// line so the cached-hit path stays compact without slowing the refresh.
+    #[inline(never)]
+    fn refresh(&mut self) -> ReadGuard<'_, T> {
+        let guard = self.local.pin();
+        self.cached = Some(Arc::clone(&*guard));
+        self.cached_version = guard.version();
+        ReadGuard {
+            cached: self
+                .cached
+                .as_ref()
+                .expect("refresh installs a cached snapshot"),
         }
     }
 
@@ -391,18 +414,29 @@ impl<T> Writer<T> {
     /// returning [`Ok`]; drop writers before dropping the container.
     pub fn store(&mut self, value: T) -> Result<(), T> {
         let mut value = value;
+        let mut backpressure_spins = 0u32;
         loop {
-            if self.shared.shutdown.load(Ordering::Acquire) {
+            if self.shared.shutdown.0.load(Ordering::Acquire) {
                 return Err(value);
             }
             match self.producer.push(value) {
                 Ok(()) => {
-                    self.shared.unpark_aggregator();
+                    // Only wake a parked aggregator. Calling `unpark` on every
+                    // store makes writers contend on the park token cache line
+                    // during dense submission.
+                    if self.shared.parked.0.load(Ordering::Acquire) {
+                        self.shared.unpark_aggregator();
+                    }
                     return Ok(());
                 },
                 Err(rtrb::PushError::Full(back)) => {
                     value = back;
-                    std::thread::yield_now();
+                    if backpressure_spins < BACKPRESSURE_SPIN_HINTS {
+                        backpressure_spins += 1;
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
                 },
             }
         }
@@ -431,8 +465,11 @@ struct ProducerEntry<T> {
 }
 
 struct Shared<T> {
+    // Writer hot-path flags live on their own lines: the aggregator locks
+    // `registry` and toggles `parked` while writers read both flags.
+    shutdown: CacheLine<AtomicBool>,
+    parked: CacheLine<AtomicBool>,
     registry: Mutex<Vec<ProducerEntry<T>>>,
-    shutdown: AtomicBool,
     capacity: usize,
     idle_tick: Duration,
     aggregator: OnceLock<Thread>,
@@ -542,8 +579,9 @@ impl<T: Send + Sync + 'static> MwRcuBuilder<T> {
     /// Create the container and start the background aggregator thread.
     pub fn build(self, initial: T) -> MwRcu<T> {
         let shared = Arc::new(Shared {
+            shutdown: CacheLine(AtomicBool::new(false)),
+            parked: CacheLine(AtomicBool::new(false)),
             registry: Mutex::new(Vec::new()),
-            shutdown: AtomicBool::new(false),
             capacity: self.capacity,
             idle_tick: self.idle_tick,
             aggregator: OnceLock::new(),
@@ -665,14 +703,14 @@ impl<T: Send + Sync + 'static> fmt::Debug for MwRcu<T> {
                 &self.shared.auto_reclaim_threshold,
             )
             .field("writers", &self.shared.registry.lock().unwrap().len())
-            .field("shutdown", &self.shared.shutdown.load(Ordering::Relaxed))
+            .field("shutdown", &self.shared.shutdown.0.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
 
 impl<T: Send + Sync + 'static> Drop for MwRcu<T> {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.shutdown.0.store(true, Ordering::Release);
         // Unpark the aggregator so it observes the flag without waiting out the
         // idle tick, drains the rings one final time, and exits. A push landing
         // after that final drain is lost (see the struct docs); drop writers
@@ -737,12 +775,13 @@ where
     // Set when the previous pass found work; entitles the next empty pass to a
     // bounded spin instead of a full sleep.
     let mut was_active = false;
+    let mut parked_announced = false;
     let mut reclaim_retry = false;
     loop {
         // Observe shutdown before draining: once it is visible, this pass covers
         // every push from writers that closed before `MwRcu::drop`. Loading it
         // after the drain missed pushes landing between drain and shutdown check.
-        let shutdown = shared.shutdown.load(Ordering::Acquire);
+        let shutdown = shared.shutdown.0.load(Ordering::Acquire);
         let mut latest = None;
         {
             let mut registry = shared.registry.lock().unwrap();
@@ -760,11 +799,11 @@ where
                 !closed
             });
         }
-        // Superseded snapshots (their `T::drop`) drop here, outside the registry
-        // lock: a panicking `T::drop` must not poison the lock and stall writer
-        // creation forever.
-        superseded.clear();
         if let Some(value) = latest {
+            if parked_announced {
+                shared.parked.0.store(false, Ordering::Relaxed);
+                parked_announced = false;
+            }
             // A pass publishes its final state. Values from earlier rings in the
             // same pass are already superseded and do not need their own version.
             if cell.try_store(Arc::new(value)).is_err() {
@@ -775,9 +814,15 @@ where
             if reclaim_retry && cell.try_collect().is_ok() {
                 reclaim_retry = false;
             }
+            // Superseded snapshots (their `T::drop`) drop here, outside the
+            // registry lock and after publication so their destruction does not
+            // delay visibility of the newest snapshot. A panicking `T::drop`
+            // must not poison the lock and stall writer creation forever.
+            superseded.clear();
             was_active = true;
             continue; // Busy while work remains; no sleep between busy passes.
         }
+        superseded.clear();
         // Dead reader slots are removed only by cell collection. Trigger it on
         // an empty pass so an idle container does not retain slots after reader
         // handles were dropped; busy passes collect via publication GC.
@@ -804,7 +849,16 @@ where
             }
             continue;
         }
+        if !parked_announced {
+            // Announce parking, then scan once more before actually parking so a
+            // store that missed the flag is still drained.
+            shared.parked.0.store(true, Ordering::Release);
+            parked_announced = true;
+            continue;
+        }
         std::thread::park_timeout(shared.idle_tick);
+        parked_announced = false;
+        shared.parked.0.store(false, Ordering::Relaxed);
     }
 }
 

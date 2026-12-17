@@ -25,7 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The aggregator waits for its idle tick with `thread::park_timeout` instead of `thread::sleep`; stores, reader-handle drops, and `MwRcu::drop` unpark it, so a large configured idle tick no longer delays visibility, reader-slot cleanup, or shutdown.
+- `Reader` cache refreshes run out of line so the cached-hit path stays compact; the cached-hit path keeps one publication-version compare and dereference while the refresh retains full optimization.
+- The writer hot-path flags (`shutdown` and `parked`) are cache-line padded away from the aggregator's registry mutex and each other, avoiding false sharing between every store's flag loads and the aggregator's per-pass lock updates.
+- The aggregator publishes a pass's final snapshot before dropping superseded queued values, so their `T::drop` does not delay visibility; the drops still run on the aggregator thread outside the registry lock.
+- Full-ring backpressure spins briefly before yielding to the scheduler, avoiding a yield syscall while the aggregator is draining nearby slots.
+- The aggregator waits for its idle tick with `thread::park_timeout` instead of `thread::sleep`; reader-handle drops and `MwRcu::drop` unpark it, and stores unpark it only while it has announced parking, so a large configured idle tick no longer delays visibility, reader-slot cleanup, or shutdown while dense store submission avoids shared park-token contention.
 - Dependencies updated to `swmr-cell` 0.4, `lfrlock` 0.4, and `smr-swap` 0.11. `mw-rcu` probes the OS barrier once per process, selects the `swmr-cell` Accelerated backend when available, and falls back to Portable otherwise; the aggregator retries collection only if a publication's automatic reclamation barrier fails. `swmr-cell` 0.4 retains the newest two retired generations and defers retirements still queued at container shutdown until the last reader handle drops. Benchmarks now name the smr-swap backends Portable and Accelerated.
 - Default per-writer ring capacity is now 512 to reduce memory use. Benchmarks explicitly configure 8192 to keep their workloads independent of the default.
 - The shutdown flag is read with `Acquire` in `Writer::store`, giving the Err-on-drop contract a defined cross-thread visibility guarantee.
