@@ -1,6 +1,6 @@
 [package]
 name         = "mw-rcu"
-version      = "0.1.0"
+version      = "0.2.0"
 edition      = "2024"
 rust-version = "1.85"
 description  = "Multi-writer RCU: sharded SPSC front-end, background aggregator, cached wait-free reads, eventual visibility"
@@ -8,7 +8,7 @@ repository   = "https://github.com/lxl66566/mw-rcu"
 license      = "MIT OR Apache-2.0"
 keywords     = ["concurrent", "lock-free", "rcu", "spsc", "wait-free"]
 categories   = ["concurrency", "data-structures"]
-include      = ["/CHANGELOG.md", "/LICENSE-*", "/README.md", "/benches/**", "/src/**"]
+include      = ["/LICENSE-*", "/README.md", "/benches/**", "/src/**"]
 
 [[bench]]
 harness = false
