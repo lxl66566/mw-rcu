@@ -34,7 +34,7 @@ swmr-cell = { version = "0.4", default-features = false, features = ["std"] }
 arc-swap   = "1"
 lfrlock    = "0.4"
 smr-swap   = "0.11"
-tourbillon = "0.4.1"
+tourbillon = "0.5.0"
 
 [dev-dependencies.cargo-husky]
 version          = "1"
